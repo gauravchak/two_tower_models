@@ -2,7 +2,7 @@
 This derives from TwoTowerBaseRetrieval and adds a user history encoder.
 """
 
-from typing import List
+from typing import List, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -28,24 +28,13 @@ class TwoTowerWithUserHistoryEncoder(TwoTowerBaseRetrieval):
         item_features_size: int,
         user_value_weights: List[float],
         mips_module: nn.Module,
+        num_attention_heads: int = 4,
+        num_attention_layers: int = 2,
+        use_positional_encoding: bool = True,
+        use_l2_norm: bool = False,
+        temperature: float = 1.0,
+        padding_idx: Optional[int] = None,
     ) -> None:
-        """
-        params:
-            num_items: the number of items to return per user/query
-            user_id_hash_size: the size of the embedding table for users
-            user_id_embedding_dim (DU): internal dimension
-            user_features_size (IU): input feature size for users
-            user_history_seqlen (H): length of the user history sequence
-            item_id_hash_size: the size of the embedding table for items
-            item_id_embedding_dim (DI): internal dimension
-            item_features_size: (II) input feature size for items
-            cross_features_size: (IC) size of cross features
-            user_value_weights: T dimensional weights, such that a linear
-                combination of point-wise immediate rewards is the best predictor
-                of long term user satisfaction.
-            mips_module: a module that computes the Maximum Inner Product Search (MIPS)
-                over the item embeddings given the user embedding.
-        """
         super().__init__(
             num_items=num_items,
             user_id_hash_size=user_id_hash_size,
@@ -56,17 +45,17 @@ class TwoTowerWithUserHistoryEncoder(TwoTowerBaseRetrieval):
             item_features_size=item_features_size,
             user_value_weights=user_value_weights,
             mips_module=mips_module,
+            use_l2_norm=use_l2_norm,
+            temperature=temperature,
+            padding_idx=padding_idx,
         )
 
-        # Create a user history encoder
-        # Ideally num_attention_heads and num_attention_layers should be
-        # in a config and not hardcoded.
         self.user_history_encoder = UserHistoryEncoder(
             item_id_embedding_dim=item_id_embedding_dim,
             history_len=user_history_seqlen,
-            num_attention_heads=4,
-            num_attention_layers=3,
-            use_positional_encoding=True,
+            num_attention_heads=num_attention_heads,
+            num_attention_layers=num_attention_layers,
+            use_positional_encoding=use_positional_encoding,
         )
 
         user_history_output_dim = self.user_history_encoder.get_output_dim()
@@ -103,10 +92,11 @@ class TwoTowerWithUserHistoryEncoder(TwoTowerBaseRetrieval):
         # Pass the user history through the item embedding layer to convert to
         # embeddings from ids
         user_history_embedding = self.item_id_embedding_arch(user_history)  # [B, H, DI]
-
-        # Pass the user history through the user history encoder
+        key_padding_mask = (
+            (user_history == self.padding_idx) if self.padding_idx is not None else None
+        )
         user_history_summary = self.user_history_encoder(
-            user_history_embedding
+            user_history_embedding, key_padding_mask=key_padding_mask
         )  # [B, 2, DI]
         user_history_summary = user_history_summary.view(
             user_history_summary.shape[0], -1

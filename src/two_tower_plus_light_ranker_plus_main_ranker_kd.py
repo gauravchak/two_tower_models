@@ -67,25 +67,15 @@ class TwoTowerPlusLightRankerWithKD(TwoTowerPlusLightRanker):
 
     def train_forward(
         self,
-        user_id: torch.Tensor,  # [B]
-        user_features: torch.Tensor,  # [B, IU]
-        item_id: torch.Tensor,  # [B]
-        item_features: torch.Tensor,  # [B, II]
-        position: torch.Tensor,  # [B]
-        labels: torch.Tensor  # [B, 2 * T]
+        user_id: torch.Tensor,       # [B]
+        user_features: torch.Tensor, # [B, IU]
+        user_history: torch.Tensor,  # [B, H]
+        item_id: torch.Tensor,       # [B]
+        item_features: torch.Tensor, # [B, II]
+        position: torch.Tensor,      # [B]
+        labels: torch.Tensor,        # [B, 2 * T]
     ) -> torch.Tensor:
-        """
-        Performs the forward pass during training.
-
-        Args:
-            user_id (torch.Tensor): User ID tensor of shape [B].
-            user_features (torch.Tensor): User features tensor of shape [B, IU].
-            item_id (torch.Tensor): Item ID tensor of shape [B].
-            item_features (torch.Tensor): Item features tensor of shape [B, II].
-            position (torch.Tensor): Position tensor of shape [B].
-            labels (torch.Tensor): Label tensor of shape [B, 2 * T], containing both hard labels (T) and soft labels (T).
-
-        Returns:
-            torch.Tensor: Output tensor of the forward pass.
-        """
-        pass
+        """Experimental placeholder (not yet implemented)."""
+        raise NotImplementedError(
+            "TwoTowerPlusLightRankerWithKD.train_forward is experimental and not yet implemented."
+        )

@@ -67,6 +67,7 @@ class TwoTowerPlusLightRanker(TwoTowerWithDebiasing):
         )
         self.num_mips_items: int = num_mips_items
         self.num_ranker_user_embeddings: int = num_ranker_user_embeddings
+        self.item_id_embedding_dim: int = item_id_embedding_dim
 
         num_user_history_dims: int = 2  # Keep in sync with user history encoder
         user_history_output_dim: int = num_user_history_dims * item_id_embedding_dim
@@ -111,7 +112,7 @@ class TwoTowerPlusLightRanker(TwoTowerWithDebiasing):
             torch.Tensor: Tensor containing light ranker user embeddings. Shape: [B, NU, DI]
         """
         user_tower_input = self.process_user_features(
-            user_id=user_id, user_features=user_features
+            user_id=user_id, user_features=user_features, user_history=user_history
         )
 
         # Compute the mips step user embedding
@@ -195,7 +196,7 @@ class TwoTowerPlusLightRanker(TwoTowerWithDebiasing):
 
         # 4. Combine these rewards into a single reward estimate for each item
         net_user_value = torch.sum(
-            task_logits * torch.tensor(self.user_value_weights), dim=2
+            task_logits * self.user_value_weights, dim=2
         )  # [B, num_mips_items]
 
         # 5. Select the top num_items items based on this reward estimate
@@ -217,124 +218,48 @@ class TwoTowerPlusLightRanker(TwoTowerWithDebiasing):
         item_features: torch.Tensor,  # [B, II]
         position: torch.Tensor,  # [B]
         labels: torch.Tensor,  # [B, T]
-    ) -> float:
-        """
-        This function computes the loss during training.
-
-        Args:
-            user_id (torch.Tensor): User IDs. Shape: [B].
-            user_features (torch.Tensor): User features. Shape: [B, IU].
-            user_history (torch.Tensor): User history. Shape: [B, H].
-            item_id (torch.Tensor): Item IDs. Shape: [B].
-            item_features (torch.Tensor): Item features. Shape: [B, II].
-            position (torch.Tensor): Position. Shape: [B].
-            labels (torch.Tensor): Labels. Shape: [B, T].
-
-        Returns:
-            float: The computed loss.
-
-        Notes:
-            - The loss is computed using softmax loss and weighted by the net_user_value.
-            - Optionally, the net_user_value can be debiased by the part explained purely by position.
-            - The loss is clamped to preserve positive net_user_value and normalized between 0 and 1.
-        """
-        # Compute user embeddings
+    ) -> torch.Tensor:
         mips_user_embedding, light_ranker_user_embeddings = self.compute_user_embedding(
             user_id, user_features, user_history
         )  # [B, DI], [B, NU, DI]
-        # Compute item embeddings
         item_embeddings = self.compute_item_embeddings(
             item_id, item_features
         )  # [B, DI]
 
-        # Compute the mips step loss
-        # Compute the scores for every pair of user and item
-        mips_scores = torch.matmul(mips_user_embedding, item_embeddings.t())  # [B, B]
+        # Reuse base retrieval loss (handles buffer dtype, L2/temp, debiasing, SNIPS).
+        mips_softmax_loss = super().compute_training_loss(
+            user_embedding=mips_user_embedding,
+            item_embeddings=item_embeddings,
+            position=position,
+            labels=labels,
+        )
 
-        # You should either try to handle the popularity bias
-        # of in-batch negatives using log-Q correction or
-        # use random negatives. Mixed Negative Sampling paper suggests
-        # random negatives is a better approach.
-        # Here we are not implementing either due to time constraints.
+        # Keep raw similarity scale consistent with BaselineMIPSModule in forward().
+        q_norm = F.normalize(mips_user_embedding, p=2, dim=-1) if self.use_l2_norm else mips_user_embedding
+        k_norm = F.normalize(item_embeddings, p=2, dim=-1) if self.use_l2_norm else item_embeddings
+        mips_diag_scores = (q_norm * k_norm).sum(dim=-1)  # [B]
 
-        # Compute softmax loss
-        mips_step_target = torch.arange(
-            mips_scores.shape[0], device=mips_scores.device
-        )  # [B]
-        # We are not reducing to mean since not every row in the batch is a
-        # "positive" example. We are weighting the loss by the net_user_value
-        # after this to give more weight to the positive examples and possibly
-        # 0 weight to the hard-negative examples.
-        mips_softmax_loss = F.cross_entropy(
-            input=mips_scores, target=mips_step_target, reduction="none"
-        )  # [B]
-
-        # Compute the weighted average of the labels using user_value_weights
-        # In the simplest case, assume you have a single label per item.
-        # This label is either 1 or 0 depending on whether the user engaged
-        # with this item when recommended. Then the net_user_value is non zero
-        # actually exactly 1 when the user engaged with the item and 0 otherwise.
-        net_user_value = torch.matmul(labels, self.user_value_weights)  # [B]
-
-        # Optionally debias the net_user_value by the part explained purely
-        # by position. Not implemented in this version. Hence net_user_value
-        # is unchanged and additional_loss is 0.
-        net_user_value, additional_loss = self.debias_net_user_value(
-            net_user_value, position, mips_user_embedding
-        )  # [B], [1]
-
-        # Floor by epsilon to only preserve positive net_user_value
-        net_user_value = torch.clamp(
-            net_user_value, min=0.000001  # small epsilon to avoid divide by 0
-        )  # [B]
-
-        # Compute the product of loss and net_user_value, so that rows with
-        # higher net_user_value get more signal.
-        mips_softmax_loss = mips_softmax_loss * net_user_value  # [B]
-        mips_softmax_loss = torch.mean(mips_softmax_loss)  # [1]
-        # Optionally add the position bias loss to the loss
-        mips_softmax_loss = mips_softmax_loss + additional_loss
-
-        # Compute the light ranker loss
-
-        # Compute light ranker input
-        # Dot product for each user embedding with each item embedding
+        # Light ranker target-aware pooling
         ranker_scores = torch.bmm(
-            light_ranker_user_embeddings,  # [B, NU, DI]
-            item_embeddings.unsqueeze(2),  # [B, DI, 1]
-        )  # [B, NU, 1]
-        ranker_scores = ranker_scores.squeeze(2)  # [B, NU]
-        # Convert to probabilities
+            light_ranker_user_embeddings,      # [B, NU, DI]
+            item_embeddings.unsqueeze(2),      # [B, DI, 1]
+        ).squeeze(2)                           # [B, NU]
         ranker_probs = F.softmax(ranker_scores, dim=1)  # [B, NU]
-        # Compute weighted sum of user embeddings
         target_aware_user_embeddings = torch.bmm(
-            ranker_probs.unsqueeze(1),  # [B, 1, NU]
-            light_ranker_user_embeddings,  # [B, NU, DI]
-        )  # [B, 1, DI]
-        target_aware_user_embeddings = target_aware_user_embeddings.squeeze(
-            1
-        )  # [B, DI]
+            ranker_probs.unsqueeze(1),         # [B, 1, NU]
+            light_ranker_user_embeddings,      # [B, NU, DI]
+        ).squeeze(1)                           # [B, DI]
 
-        # Take diagonal of mips_scores to get the relevance for impresed items
-        mips_scores = torch.diag(mips_scores)  # [B]
-        # Concatenate
-        # mips_item_emb to capture item specific info
-        # target_aware_user_embeddings captures importance weights of each user embedding
-        # scores to capture mutual info of each user embedding with item (~ Factoization Machines)
-        # mips_scores.diag to capture the relevance of the mips user embedding.
         concatenated_input = torch.cat(
             [
-                item_embeddings,  # [B, DI]
+                item_embeddings,               # [B, DI]
                 target_aware_user_embeddings,  # [B, DI]
-                ranker_scores,  # [B, NU]
-                mips_scores.unsqueeze(1),  # [B, 1]
+                ranker_scores,                 # [B, NU]
+                mips_diag_scores.unsqueeze(1), # [B, 1]
             ],
-            dim=2,
+            dim=1,                             # fixed from dim=2!
         )  # [B, 2 * DI + NU + 1]
 
-        # 3. Compute pointwise immediate reward estimates for each of these items
         task_logits = self.light_ranker(concatenated_input)  # [B, T]
-
-        # Compute binary cross entropy (BCE) loss with labels
-        light_ranker_bce_loss = F.binary_cross_entropy_with_logits(task_logits, labels)
+        light_ranker_bce_loss = F.binary_cross_entropy_with_logits(task_logits, labels.float())
         return mips_softmax_loss + light_ranker_bce_loss

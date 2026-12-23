@@ -51,8 +51,8 @@ class DummyRecDataset(Dataset):
             0, num_items, (num_samples,)
         )  # [num_samples] values: 0 to num_items-1
         self.labels = torch.randint(
-            0, 2, (num_samples,)
-        ).float()  # [num_samples] values: 0 or 1
+            0, 2, (num_samples, 1)
+        ).float()  # [num_samples, T=1]
 
         # For demonstration, let's just generate random features, history, etc.
         self.user_features = torch.randn(num_samples, feature_dim)
@@ -119,6 +119,7 @@ def train_one_epoch(model, dataloader, optimizer, device):
             labels,
         )
 
+        assert torch.isfinite(batch_loss), f"Non-finite loss: {batch_loss}"
         # Backprop & update
         optimizer.zero_grad()
         batch_loss.backward()
@@ -136,7 +137,7 @@ def train_one_epoch(model, dataloader, optimizer, device):
 
 
 def main(args):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(args.device)
     print(f"Running on device: {device}")
 
     # Parameters for TwoTowerBaseRetrieval
@@ -249,6 +250,9 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--learning_rate", type=float, default=1e-3, help="Learning rate"
+    )
+    parser.add_argument(
+        "--device", type=str, default="cpu", help="Device (cpu, cuda, mps)"
     )
 
     args = parser.parse_args()

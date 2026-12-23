@@ -77,53 +77,30 @@ class TwoTowerWithDebiasing(TwoTowerWithUserHistoryEncoder):
     def debias_net_user_value(
         self,
         net_user_value: torch.Tensor,  # [B]
-        position: torch.Tensor,  # [B]
+        position: torch.Tensor,        # [B]
         user_embedding: torch.Tensor,  # [B, DI]
+        max_w: float = 10.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Combined reward-expectation debiasing by E[nuv | position, user].
+
+        Fixes:
+          - Squeezes E_nuv_position from [B, 1] -> [B] (prevents [B, B] MSE broadcast!).
+          - Detaches user_embedding and E_nuv_position fed into user head so the two
+            heads don't fight or leak into retrieval embeddings.
+          - Uses softplus + eps and mean MSE, then detaches & clips final weight.
         """
-        Returns the processed net_user_value and any losses to be added to the loss function.
-        The way this is implemented is:
-        - We use position to come up with an estimate of user value: E_nuv_position
-        - We use an NN arch to model user value using user_embedding from the user
-            tower and E_nuv_position. This cumulative user value estimate is
-            E_nuv_user.
+        max_pos = self.position_bias_net_user_value.num_embeddings - 1
+        pos_safe = position.long().clamp(0, max_pos)
+        pos_raw = self.position_bias_net_user_value(pos_safe).squeeze(-1)  # [B]
+        e_nuv_pos = F.softplus(pos_raw) + 1e-3                             # [B]
 
-        Args:
-            net_user_value (torch.Tensor): The input net_user_value tensor [B].
-            position (torch.Tensor): The input position tensor of shape [B].
-            user_embedding: same as what is used in MIPS  # [B, DI]
+        user_in = torch.cat([user_embedding.detach(), e_nuv_pos.detach().unsqueeze(-1)], dim=-1)
+        user_raw = self.user_debias_net_user_value(user_in).squeeze(-1)    # [B]
+        e_nuv_user = F.softplus(user_raw) + 1e-3                           # [B]
 
-        Returns:
-            Tuple[torch.Tensor, torch.Tensor]: A tuple containing the processed
-                net_user_value tensor and the loss tensor from estimating.
-        """
-        E_nuv_position = self.position_bias_net_user_value(position)  # [B, 1]
+        target = net_user_value.detach()
+        pos_loss = F.mse_loss(input=e_nuv_pos, target=target, reduction="mean")
+        user_loss = F.mse_loss(input=e_nuv_user, target=target, reduction="mean")
 
-        # Estimate net_user_value
-        E_nuv_user = self.user_debias_net_user_value(
-            torch.cat([user_embedding, E_nuv_position], dim=-1)
-        ).squeeze(
-            1
-        )  # [B]
-
-        # Compute MSE loss between net_user_value and E_nuv_user
-        E_nuv_position_loss = F.mse_loss(
-            input=E_nuv_position, target=net_user_value, reduction="sum"
-        )  # [1]
-
-        # Compute MSE loss between net_user_value and E_nuv_user
-        E_nuv_user_loss = F.mse_loss(
-            input=E_nuv_user, target=net_user_value, reduction="sum"
-        )  # [1]
-
-        # Ensure that estimated_net_user_value is positive
-        E_nuv_user = torch.clamp(
-            E_nuv_user, min=1e-3  # Small positive number, choose as per your data
-        )  # [B]
-
-        # Compute the net_user_value without user bias
-        # Since net_user_value >= 0
-        # dividing by E_nuv_user maintains the invariant net_user_value >= 0
-        net_user_value = net_user_value / E_nuv_user
-
-        return net_user_value, E_nuv_user_loss + E_nuv_position_loss
+        debiased = (net_user_value / e_nuv_user.detach()).clamp(max=max_w)
+        return debiased, user_loss + pos_loss

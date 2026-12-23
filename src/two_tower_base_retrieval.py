@@ -14,12 +14,13 @@ effectively derived only from the "positives", as is assumed in two-tower
 models.
 """
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from src.baseline_mips_module import BaselineMIPSModule
+from src.losses import compute_similarity_logits, ips_tsallis_retrieval_loss
 
 
 class TwoTowerBaseRetrieval(nn.Module):
@@ -36,6 +37,9 @@ class TwoTowerBaseRetrieval(nn.Module):
         item_features_size: int,
         user_value_weights: List[float],
         mips_module: BaselineMIPSModule,
+        use_l2_norm: bool = False,
+        temperature: float = 1.0,
+        padding_idx: Optional[int] = None,
     ) -> None:
         """
         Initialize the TwoTowerBaseRetrieval model.
@@ -57,10 +61,15 @@ class TwoTowerBaseRetrieval(nn.Module):
         """
         super().__init__()
         self.num_items = num_items
-        # [T] dimensional vector describing how positive each label is.
-        # TODO add device input.
-        self.user_value_weights = torch.tensor(user_value_weights)
+        # Register as float32 buffer so .to(device) moves it safely and ints don't stay int64.
+        self.register_buffer(
+            "user_value_weights",
+            torch.tensor(user_value_weights, dtype=torch.float32),
+        )
         self.mips_module = mips_module
+        self.use_l2_norm = use_l2_norm
+        self.temperature = temperature
+        self.padding_idx = padding_idx
 
         # Create the machinery for user tower
 
@@ -95,7 +104,7 @@ class TwoTowerBaseRetrieval(nn.Module):
         # Create the archs for item tower
         # 1. Embedding layers for item id
         self.item_id_embedding_arch = nn.Embedding(
-            item_id_hash_size, item_id_embedding_dim
+            item_id_hash_size, item_id_embedding_dim, padding_idx=padding_idx
         )
         # 2. Create an arch to process the item_features
         self.item_features_arch = nn.Sequential(
@@ -278,84 +287,68 @@ class TwoTowerBaseRetrieval(nn.Module):
 
     def compute_training_loss(
         self,
-        user_embedding: torch.Tensor,  # [B, DI]
-        item_embeddings: torch.Tensor,  # [B, DI]
-        position: torch.Tensor,  # [B]
-        labels: torch.Tensor,  # [B, T]
+        user_embedding: torch.Tensor,                      # [B, DI]
+        item_embeddings: torch.Tensor,                     # [B, DI]
+        position: torch.Tensor,                            # [B]
+        labels: torch.Tensor,                              # [B, T]
+        item_ids: Optional[torch.Tensor] = None,           # [B] for dup masking
+        log_q_cand: Optional[torch.Tensor] = None,         # [B] negative-sampling logQ
+        log_pi_beta: Optional[torch.Tensor] = None,        # [B] positive exposure log-propensity
+        alpha: float = 0.0,
+        q: float = 1.0,
+        max_w: float = 20.0,
+        snips: bool = True,
     ) -> torch.Tensor:
-        # Compute the scores for every pair of user and item
-        scores = torch.matmul(user_embedding, item_embeddings.t())  # [B, B]
+        scores = compute_similarity_logits(
+            user_embedding,
+            item_embeddings,
+            use_l2_norm=self.use_l2_norm,
+            temperature=self.temperature,
+        )  # [B, B]
 
-        # You should either try to handle the popularity bias
-        # of in-batch negatives using log-Q correction or
-        # use random negatives.
-        # [Mixed Negative Sampling paper](https://research.google/pubs/mixed-negative-sampling-for-learning-two-tower-neural-networks-in-recommendations/)  noqa
-        # suggests random negatives is a better approach.
-        # Here we are restricting ourselves to in-batch negatives and we are
-        # not implementing either corrections due to time constraints.
+        # [B, T] * [T] -> [B]
+        net_user_value = torch.sum(labels.float() * self.user_value_weights, dim=-1)
 
-        # Compute softmax loss
-        # F.cross_entropy accepts target as
-        #   ground truth class indices or class probabilities;
-        # Here we are using class indices
-        target = torch.arange(scores.shape[0]).to(scores.device)  # [B]
-
-        # In the cross entropy computation below, we are not reducing
-        # to mean since not every row in the batch is a "positive" example.
-        # To only learn from positive examples, we are computing loss per row
-        # and then using per row weights. Specifically, we are weighting the
-        # loss by the net_user_value after this to give more weight to the
-        # positive examples and 0 weight to the hard-negative examples.
-        # Note that net_user_value is assumed to be non-negative.
-        loss = F.cross_entropy(
-            input=scores, target=target, reduction="none"
-        )  # [B]
-
-        # Compute the weighted average of the labels using user_value_weights
-        # In the simplest case, assume you have a single label per item.
-        # This label is either 1 or 0 depending on whether the user engaged
-        # with this item when recommended. Then the net_user_value is 1 when
-        # the user has engaged with the item and 0 otherwise.
-
-        # Reshape labels and weights for proper broadcasting
-        # labels is [B, T] and we want to multiply with weights [T]
-        net_user_value = torch.sum(labels * self.user_value_weights, dim=-1)  # [B]
-
-        # Optionally debias the net_user_value by the part explained purely
-        # by position. Not implemented in this version. Hence net_user_value
-        # is unchanged and additional_loss is 0.
+        # Optional reward-expectation debiasing (distinct from exposure IPS on pi_beta).
         net_user_value, additional_loss = self.debias_net_user_value(
             net_user_value=net_user_value,
             position=position,
             user_embedding=user_embedding,
-        )  # [B], [1]
+        )
+        net_user_value = torch.clamp(net_user_value, min=0.0)
 
-        # Floor by epsilon to only preserve positive net_user_value
-        net_user_value = torch.clamp(
-            net_user_value, min=0.000001  # small epsilon to avoid divide by 0
-        )  # [B]
-        # Normalize net_user_value by the max value of it in batch.
-        # This is to ensure that the net_user_value is between 0 and 1.
-        net_user_value = net_user_value / torch.max(net_user_value)  # [B]
-
-        # Compute the product of loss and net_user_value
-        loss = loss * net_user_value  # [B]
-        loss = torch.mean(loss)  # ()
-
-        # This loss helps us learn the debiasing archs
-        loss = loss + additional_loss
-        return loss
+        # If a batch has zero positive weight, return differentiable 0 rather than
+        # dividing by a clamped epsilon that turns all negatives into weight 1.0.
+        loss = ips_tsallis_retrieval_loss(
+            logits=scores,
+            log_pi_beta=log_pi_beta,
+            alpha=alpha,
+            q=q,
+            max_w=max_w,
+            snips=snips,
+            log_q_cand=log_q_cand,
+            item_ids=item_ids,
+            sample_weights=net_user_value,
+        )
+        return loss + additional_loss
 
     def train_forward(
         self,
-        user_id: torch.Tensor,  # [B]
-        user_features: torch.Tensor,  # [B, IU]
-        user_history: torch.Tensor,  # [B, H]
-        item_id: torch.Tensor,  # [B]
-        item_features: torch.Tensor,  # [B, II]
-        position: torch.Tensor,  # [B]
-        labels: torch.Tensor,  # [B, T]
-    ) -> float:
+        user_id: torch.Tensor,                             # [B]
+        user_features: torch.Tensor,                       # [B, IU]
+        user_history: torch.Tensor,                        # [B, H]
+        item_id: torch.Tensor,                             # [B]
+        item_features: torch.Tensor,                       # [B, II]
+        position: torch.Tensor,                            # [B]
+        labels: torch.Tensor,                              # [B, T]
+        mask_duplicates: bool = False,
+        log_q_cand: Optional[torch.Tensor] = None,
+        log_pi_beta: Optional[torch.Tensor] = None,
+        alpha: float = 0.0,
+        q: float = 1.0,
+        max_w: float = 20.0,
+        snips: bool = True,
+    ) -> torch.Tensor:
         """
         This function computes the loss during training.
 
@@ -390,5 +383,12 @@ class TwoTowerBaseRetrieval(nn.Module):
             item_embeddings=item_embeddings,
             position=position,
             labels=labels,
+            item_ids=item_id if mask_duplicates else None,
+            log_q_cand=log_q_cand,
+            log_pi_beta=log_pi_beta,
+            alpha=alpha,
+            q=q,
+            max_w=max_w,
+            snips=snips,
         )
         return loss  # ()

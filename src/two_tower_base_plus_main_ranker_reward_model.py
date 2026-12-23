@@ -58,8 +58,8 @@ class TwoTowerWithMainRankerReward(TwoTowerWithDebiasing):
             user_value_weights=user_value_weights,
             mips_module=mips_module,
         )
-        # Train a proxy ranker
-        simple_ranker = nn.Linear(2 * item_id_embedding_dim + 1, len(user_value_weights))
+        # Register proxy ranker module (experimental placeholder for future KL alignment).
+        self.simple_ranker = nn.Linear(2 * item_id_embedding_dim + 1, len(user_value_weights))
 
     def train_forward(
         self,
@@ -70,7 +70,7 @@ class TwoTowerWithMainRankerReward(TwoTowerWithDebiasing):
         item_features: torch.Tensor,  # [B, II]
         position: torch.Tensor,  # [B]
         labels: torch.Tensor  # [B, T]
-    ) -> float:
+    ) -> torch.Tensor:
         """
         This function computes the loss during training.
 

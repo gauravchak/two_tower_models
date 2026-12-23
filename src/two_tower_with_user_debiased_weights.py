@@ -100,36 +100,18 @@ class TwoTowerWithUserDebiasedWeights(TwoTowerWithUserHistoryEncoder):
     def debias_net_user_value(
         self,
         net_user_value: torch.Tensor,  # [B]
-        position: torch.Tensor,  # [B]
+        position: torch.Tensor,        # [B]
         user_embedding: torch.Tensor,  # [B, DI]
+        max_w: float = 10.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Returns the processed net_user_value and any losses to be added to the loss function.
+        """Reward-expectation debiasing by E[nuv | user] (distinct from exposure IPS).
 
-        Args:
-            net_user_value (torch.Tensor): The input net_user_value tensor [B].
-            position (torch.Tensor): The input position tensor of shape [B].
-            user_embedding: same as what is used in MIPS  # [B, DI]
-
-        Returns:
-            Tuple[torch.Tensor, torch.Tensor]: A tuple containing the processed
-                net_user_value tensor and the loss tensor from estimating.
+        Detaches `user_embedding` and the returned weight so the auxiliary head
+        cannot corrupt the retrieval tower or collapse the denominator.
+        Uses softplus + eps (smooth gradient everywhere) and mean MSE loss.
         """
-        # Estimate net_user_value from user_embedding
-        estimated_net_user_value = self.user_debias_net_user_value(
-            user_embedding
-        ).squeeze(
-            1
-        )  # [B]
-        # Ensure that estimated_net_user_value is positive
-        estimated_net_user_value = torch.clamp(
-            estimated_net_user_value,
-            min=1e-1,  # Small positive number, choose as per your data
-        )  # [B]
-        # Compute MSE loss between net_user_value and estimated_net_user_value
-        estimated_net_user_value_loss = F.mse_loss(
-            input=estimated_net_user_value, target=net_user_value, reduction="sum"
-        )  # [1]
-        # Compute the net_user_value without user bias
-        net_user_value = net_user_value / estimated_net_user_value
-        return net_user_value, estimated_net_user_value_loss
+        raw = self.user_debias_net_user_value(user_embedding.detach()).squeeze(-1)  # [B]
+        estimated = F.softplus(raw) + 1e-3                                          # [B]
+        aux_loss = F.mse_loss(input=estimated, target=net_user_value.detach(), reduction="mean")
+        debiased = (net_user_value / estimated.detach()).clamp(max=max_w)
+        return debiased, aux_loss

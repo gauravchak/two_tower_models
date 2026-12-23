@@ -76,38 +76,15 @@ class TwoTowerWithPositionDebiasedWeights(TwoTowerWithUserHistoryEncoder):
     def debias_net_user_value(
         self,
         net_user_value: torch.Tensor,  # [B]
-        position: torch.Tensor,  # [B]
+        position: torch.Tensor,        # [B]
         user_embedding: torch.Tensor,  # [B, DI]
+        max_w: float = 10.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Returns the processed net_user_value and any losses to be added to the loss function.
-
-        Args:
-            net_user_value (torch.Tensor): The input net_user_value tensor [B].
-            position (torch.Tensor): The input position tensor of shape [B].
-            user_embedding: same as what is used in MIPS  # [B, DI]
-
-        Returns:
-            Tuple[torch.Tensor, torch.Tensor]: A tuple containing the processed
-                net_user_value tensor and the position_bias_loss tensor.
-        """
-        # Estimate the part of user value that is explained purely by position.
-        estimated_net_user_value = self.position_bias_net_user_value(position).squeeze(
-            1
-        )  # [B]
-
-        # Compute MSE loss between net_user_value and estimated_net_user_value
-        # The gradient from this loss will help to train position_bias_net_user_value
-        estimated_net_user_value_loss = F.mse_loss(
-            input=estimated_net_user_value, target=net_user_value, reduction="sum"
-        )  # [1]
-
-        # Ensure that estimated_net_user_value is positive
-        estimated_net_user_value = torch.clamp(
-            estimated_net_user_value,
-            min=1e-3,  # Small positive number, choose as per your data
-        )  # [B]
-
-        # Compute the net_user_value without position bias
-        net_user_value = net_user_value / estimated_net_user_value
-        return net_user_value, estimated_net_user_value_loss
+        """Reward-expectation debiasing by E[nuv | position] (distinct from exposure IPS)."""
+        max_pos = self.position_bias_net_user_value.num_embeddings - 1
+        pos_safe = position.long().clamp(0, max_pos)
+        raw = self.position_bias_net_user_value(pos_safe).squeeze(-1)  # [B]
+        estimated = F.softplus(raw) + 1e-3                             # [B]
+        aux_loss = F.mse_loss(input=estimated, target=net_user_value.detach(), reduction="mean")
+        debiased = (net_user_value / estimated.detach()).clamp(max=max_w)
+        return debiased, aux_loss
