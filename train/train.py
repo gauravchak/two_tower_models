@@ -117,6 +117,7 @@ def train_one_epoch(model, dataloader, optimizer, device):
             item_features,
             positions,
             labels,
+            mask_duplicates=True,
         )
 
         assert torch.isfinite(batch_loss), f"Non-finite loss: {batch_loss}"
@@ -150,7 +151,9 @@ def main(args):
     item_features_size: int = args.feature_dim
     # tasknum: int = 1 # Not used in this example
     mips_module = BaselineMIPSModule(
-        corpus_size=args.num_items, embedding_dim=item_id_embedding_dim
+        corpus_size=args.num_items,
+        embedding_dim=item_id_embedding_dim,
+        use_l2_norm=True,
     )
 
     # Instantiate model
@@ -164,6 +167,8 @@ def main(args):
         item_features_size=item_features_size,
         user_value_weights=[1.0],
         mips_module=mips_module,
+        use_l2_norm=True,
+        temperature=0.1,
     ).to(device)
 
     # Create dummy dataset
