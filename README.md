@@ -45,8 +45,40 @@ and learn how to make the retrieval more aligned with the ranking model.
 
 ## [baseline_mips_module.py](./src/baseline_mips_module.py)
 
-This is a helper file with a matrix multiplication approach to maximum inner product search.
+This is a helper file with a matrix multiplication approach to maximum inner product search (`update_corpus()` replaces the buffer with learned item embeddings).
 This helps us in having a PyTorch implementation to write tests on.
+
+## Loss Suite, Propensity Estimators & MovieLens-1M Benchmark
+
+[`src/losses.py`](./src/losses.py) provides a clean, float32-safe progression from baseline `ce.mean()` to `logQ` negative-sampling debiasing, tempered/clipped IPS/SNIPS, and fixed-`q` Tsallis stop-grad gradient surrogates (`q ∈ {0.0, 0.5, 1.0}`), while [`src/propensity.py`](./src/propensity.py) separates train-split empirical frequency priors (`EmpiricalItemPropensity`) from impression-trained auxiliary propensity heads (`DetachedPropensityEstimator`, validated against ground-truth `π_β` in [`train/benchmark_synthetic_ips.py`](./train/benchmark_synthetic_ips.py): Pearson `r = 0.9648`, MAE `0.0119`).
+
+<p align="center">
+  <img src="./images/movielens_1m_ablation.png" width="100%" alt="Figure 1: MovieLens-1M two-tower retrieval ablation across CE, LogQ, popularity-IPS, and Tsallis q" />
+  <br />
+  <sub><b>Figure 1.</b> <i>MovieLens-1M full-corpus retrieval ablation</i> (<code>rating ≥ 4</code>, chronological leave-two-out, 6,035 users, 3,533 items, seen items masked at eval, <code>dim=64, bs=512, 12 epochs, lr=5e-3</code>, seed 42). <b>(A)</b> Overall, Head (top 20% train items), and Tail (bottom 80% train items) Recall@20. <b>(B)</b> Head–Tail Pareto frontier with marker area proportional to Coverage@20. Note that popularity-based <code>pop-IPS</code> uses item frequency <i>Q</i>(<i>i</i>) as a proxy because MovieLens-1M has no logged impressions — demonstrating empirically why dividing positive loss by <i>Q</i>(<i>i</i>)<sup>α</sup> conflates exposure with true relevance.</sub>
+</p>
+
+| Config | Best Ep | `R@10` | `R@20` | `R@50` | `NDCG@10` | `Head R@20` | `Tail R@20` | `Cov@20` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ce_raw` *(unnorm dot)* | 1 | 4.24 | 7.94 | 15.10 | 2.02 | 7.40 | 8.87 | 72.2% |
+| `ce_l2` *(L2 + τ=0.1, `q=1.0`)* | 12 | 4.41 | 8.37 | 16.39 | 2.10 | 7.12 | **10.55** | 99.6% |
+| **`logq`** *(neg debias, `q=1.0`)* | 10 | **7.92** | **14.83** | **27.89** | **3.88** | **21.66** | 2.91 | 55.0% |
+| **`logq_tsallis_q0.5`** *(neg debias + `q=0.5`)* | 10 | 6.45 | 11.58 | 23.74 | 3.19 | 13.40 | 8.41 | 88.5% |
+| `tsallis_q0.5` | 5 | 4.08 | 7.17 | 14.18 | 1.92 | 5.58 | 9.96 | 99.9% |
+| `tsallis_q0.0` *(vanishing grad)* | 1 | 2.45 | 4.57 | 8.38 | 1.19 | 4.95 | 3.91 | **100.0%** |
+| `ips_a0.5` *(pop-IPS proxy, α=0.5)* | 10 | 2.97 | 5.40 | 11.12 | 1.45 | 3.47 | 8.78 | **100.0%** |
+| `ips_a1.0` *(pop-IPS proxy, α=1.0)* | 12 | 2.15 | 3.48 | 6.98 | 1.06 | 1.36 | 7.19 | 99.3% |
+| `ips_a0.5_q0.5` | 6 | 1.99 | 3.23 | 6.25 | 0.89 | 1.28 | 6.64 | 99.0% |
+
+*Key takeaways from **Figure 1**: (1) `logQ` negative-sampling correction boosts overall `R@20` by +77% (`8.37 → 14.83`), but collapses Tail Recall (`10.55 → 2.91`). (2) Combining **`logQ` + Tsallis `q = 0.5`** lands cleanly on the Pareto frontier (`R@20 = 11.58`, `Tail = 8.41`, `Cov = 88.5%`). (3) `tsallis_q0.0` stalls early (`4.57`), echoing Commitment Tuning's vanishing-gradient behavior. (4) Applying `pop-IPS` on MovieLens-1M hurts both overall and Head Recall because frequency mixes exposure with relevance — motivating true impression-logged benchmarks (KuaiRec / Open Bandit Dataset) next.*
+
+### Run Tests & Benchmarks
+```bash
+pytest -v
+python -m train.train --num_epochs 2 --device cpu
+python train/benchmark_synthetic_ips.py
+python train/benchmark_movielens.py --epochs 12 --device cpu
+```
 
 # References
 

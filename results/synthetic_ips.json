@@ -1,0 +1,20 @@
+{
+  "n_clicks": 905,
+  "propensity_pearson_r": 0.9648,
+  "propensity_mae": 0.0119,
+  "ce": {
+    "R@12": 28.78,
+    "Head_R@12": 50.2,
+    "Tail_R@12": 23.15
+  },
+  "ips_pi_beta_hat": {
+    "R@12": 28.56,
+    "Head_R@12": 48.73,
+    "Tail_R@12": 23.25
+  },
+  "ips_oracle": {
+    "R@12": 28.06,
+    "Head_R@12": 48.2,
+    "Tail_R@12": 22.76
+  }
+}
