@@ -1,10 +1,10 @@
-"""Basic Maximum Inner Product Search (MIPS) using PyTorch.
-"""
+"""Basic Maximum Inner Product Search (MIPS) using PyTorch."""
 
 from typing import Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class BaselineMIPSModule(nn.Module):
@@ -12,61 +12,39 @@ class BaselineMIPSModule(nn.Module):
         self,
         corpus_size: int,
         embedding_dim: int,
+        use_l2_norm: bool = False,
     ) -> None:
-        """
-        Initialize the BaselineMIPSModule.
-
-        Args:
-            corpus_size (int): The size of the corpus.
-            embedding_dim (int): The dimension of the embeddings.
-
-        Returns:
-            None
-        """
-        super(BaselineMIPSModule, self).__init__()
+        super().__init__()
         self.corpus_size = corpus_size
         self.embedding_dim = embedding_dim
-        # Create a random corpus of size [corpus_size, embedding_dim]
-        self.corpus = torch.randn(corpus_size, embedding_dim)  # [C, DI]
+        self.use_l2_norm = use_l2_norm
+        # Register as buffer so .to(device) moves the corpus properly.
+        self.register_buffer("corpus", torch.randn(corpus_size, embedding_dim))
+
+    @torch.no_grad()
+    def update_corpus(self, embeddings: torch.Tensor) -> None:
+        """Replace corpus buffer with learned item embeddings [corpus_size, embedding_dim]."""
+        if embeddings.shape != (self.corpus_size, self.embedding_dim):
+            raise ValueError(
+                f"Expected embeddings shape {(self.corpus_size, self.embedding_dim)}, "
+                f"got {tuple(embeddings.shape)}"
+            )
+        emb = embeddings.detach().to(device=self.corpus.device, dtype=self.corpus.dtype)
+        if self.use_l2_norm:
+            emb = F.normalize(emb, p=2, dim=-1)
+        self.corpus.copy_(emb)
 
     def forward(
-        self, 
+        self,
         query_embedding: torch.Tensor,  # [B, DI]
-        num_items: int,  # (NI)
+        num_items: int,                 # (NI)
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Returns MIPS ids and embeddings for the given user embedding.
-        Note that in the complete implementation you will need item ids
-        and not just MIPS indices.
+        """Return (top_indices [B, NI], top_scores [B, NI], top_embeddings [B, NI, DI])."""
+        if num_items <= 0 or num_items > self.corpus_size:
+            raise ValueError(f"num_items must be in [1, {self.corpus_size}], got {num_items}")
 
-        Args:
-            query_embedding (torch.Tensor): The user embedding tensor of shape
-                [B, DU].
-            num_items (int): (NI) The number of items.
-
-        Returns:
-            torch.Tensor:
-                The MIPS ids tensor of shape [B, NI]
-                The MIPS scores tensor of shape [B, NI]
-                The MIPS embeddings tensor of shape [B, NI, DI]
-        """
-        # Find the top NI items in the corpus using torch.topk
-        # Note: torch.topk returns a tuple of (values, indices)
-        #   dots: [B, NI]
-        #   indices: [B, NI]
-        mips_scores, indices = torch.topk(
-            torch.matmul(query_embedding, self.corpus.T),
-            k=num_items,
-            dim=1,
-        )
-        # Expand indices to create a 3D tensor [B, num_items, 1]
-        expanded_indices = indices.unsqueeze(2)
-
-        # Use the expanded indices to gather embeddings from self.corpus
-        embeddings = self.corpus[expanded_indices]
-
-        # Squeeze to remove the extra dimension
-        embeddings = embeddings.squeeze(2)
-
-        # Return indices [B, NI], mips_scores [B, NI], embeddings [B, NI, DI]
+        q = F.normalize(query_embedding, p=2, dim=-1) if self.use_l2_norm else query_embedding
+        dots = torch.matmul(q, self.corpus.t())  # [B, C]
+        mips_scores, indices = torch.topk(dots, k=num_items, dim=1)
+        embeddings = self.corpus[indices]        # [B, NI, DI]
         return indices, mips_scores, embeddings
